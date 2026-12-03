@@ -34,7 +34,7 @@ jobs:
       - name: Ensure npm supports OIDC
         run: |
           npm --version
-          npm install -g npm@latest
+          npm install -g npm@12
           npm --version
 
       - name: Sanity check
@@ -43,10 +43,19 @@ jobs:
           npm test
           node -e "const p=require('./package.json'); if(!p.name||!p.version) process.exit(1)"
 
+      # Only a tag push publishes. A manual dispatch is a verification run,
+      # so it can never try to publish a version that already exists.
+      #
       # NODE_AUTH_TOKEN must be COMPLETELY ABSENT here, not an empty string:
       # npm only falls back to the OIDC exchange when no token is available.
       # Remove any .npmrc that could carry a stale token, then publish.
       - name: Publish to npm
+        if: startsWith(github.ref, 'refs/tags/v')
         run: |
+          VERSION=$(node -p "require('./package.json').version")
+          if npm view "dsh-conversation-find@$VERSION" version >/dev/null 2>&1; then
+            echo "::notice::dsh-conversation-find@$VERSION is already published — nothing to publish"
+            exit 0
+          fi
           rm -f "$NPM_CONFIG_USERCONFIG" "$HOME/.npmrc" .npmrc
           env -u NODE_AUTH_TOKEN -u NODE_AUTH -u NPM_TOKEN npm publish --provenance --access public
