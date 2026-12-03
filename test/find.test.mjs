@@ -16,10 +16,12 @@ function engine(count, check) {
   const text = { nodeType: 3, nodeValue: typeof count === 'string' ? count : 'hit' }
   const nodes = typeof count === 'string' ? [text] : Array(count).fill(text)
   run(search + check, {
-    MAX_HITS: 2000, HIT_ATTR: 'data-cf-hit', Node: { TEXT_NODE: 3 }, findScope: () => ({}),
+    MAX_HITS: 2000, HIT_ATTR: 'data-cf-hit', FLASH_ATTR: 'data-cf-flash', FLASH_MS: 1600,
+    ANCHOR_ATTRS: ['data-chat-node-key', 'data-chat-anchor-key', 'data-chat-turn'], CONTEXT_CHARS: 32,
+    Node: { TEXT_NODE: 3 }, findScope: () => ({}),
     collectTextNodes: () => nodes, ensureStyle() {}, paint() {},
     document: { createRange: () => ({ setStart(n, at) { this.text = n.nodeValue; assert.ok(at >= 0 && at <= this.text.length) }, setEnd(n, at) { assert.ok(at >= 0 && at <= this.text.length) }, surroundContents() {} }), createElement: () => ({ setAttribute() {} }) },
-    setCount() {}, setPosition() {}, setOverflow() {}, observerRef: { current: null },
+    setCount() {}, setPosition() {}, setOverflow() {}, setIncomplete() {}, setStatus() {}, observerRef: { current: null },
   })
 }
 test('same-order streamed rescan keeps the active hit', () => {
@@ -72,4 +74,161 @@ test('same-root navigation restores destination query', () => {
 })
 test('a final mutation shortly after searching still schedules a refresh', () => {
   run(fixture + syncStart + observer + `onMutations(records); assert.equal(pending.length, 1)`)
+})
+
+// ---- v0.3.6 · 定位诚实性补丁 ------------------------------------------------
+
+const navSlice = between('      const step =', '      const close =')
+
+const commonCtx = (over) => ({
+  MAX_HITS: 2000,
+  HIT_ATTR: 'data-cf-hit',
+  FLASH_ATTR: 'data-cf-flash',
+  FLASH_MS: 1600,
+  ANCHOR_ATTRS: ['data-chat-node-key', 'data-chat-anchor-key', 'data-chat-turn'],
+  CONTEXT_CHARS: 32,
+  Node: { TEXT_NODE: 3 },
+  document: {
+    body: {},
+    querySelector: () => null,
+    createRange: () => ({ setStart() {}, setEnd() {}, surroundContents() {} }),
+    createElement: () => ({ setAttribute() {}, removeAttribute() {}, getAttribute: () => null })
+  },
+  findScope: () => ({}),
+  collectTextNodes: () => [],
+  ensureStyle() {},
+  paint() {},
+  setCount() {},
+  setPosition() {},
+  setOverflow() {},
+  setIncomplete() {},
+  setStatus() {},
+  observerRef: { current: null },
+  window: { clearTimeout() {}, setTimeout() { return 1 } },
+  ...over
+})
+
+test('a detached hit fails loudly and the ordinal does not advance', () => {
+  const calls = []
+  run(search + navSlice + `
+    const mark = { isConnected: false, getAttribute: () => null, setAttribute() {}, removeAttribute() {} }
+    marks = [mark]
+    hitAnchors = [{ anchor: null, context: '', occurrence: 0, match: 'hit' }]
+    currentIndex = 0
+    step(1)
+    assert.equal(currentIndex, 0)
+  `, commonCtx({ setStatus: (value) => calls.push(value) }))
+  assert.ok(calls.join(' ').includes('不可定位'), calls.join(' '))
+})
+
+test('a re-created row is located by its anchor and reported as approximate', () => {
+  const calls = []
+  let scrolled = null
+  const anchorEl = { scrollIntoView() { scrolled = this } }
+  run(search + navSlice + `
+    const mark = { isConnected: false, getAttribute: () => null, setAttribute() {}, removeAttribute() {} }
+    marks = [mark]
+    hitAnchors = [{ anchor: { attr: 'data-chat-node-key', value: 'k1' }, context: '', occurrence: 0, match: 'hit' }]
+    currentIndex = 0
+    step(1)
+  `, commonCtx({
+    setStatus: (value) => calls.push(value),
+    document: {
+      body: {},
+      querySelector: (selector) => (selector === '[data-chat-node-key="k1"]' ? anchorEl : null)
+    }
+  }))
+  assert.ok(calls.join(' ').includes('近似'), calls.join(' '))
+  assert.equal(scrolled, anchorEl)
+})
+
+test('a rescan follows the same occurrence by anchor and context, not by ordinal', () => {
+  const row = (key) => ({ getAttribute: (attr) => (attr === 'data-chat-node-key' ? key : null) })
+  const makeNode = (text, owner) => ({ nodeType: 3, nodeValue: text, _row: owner })
+  const first = [makeNode('hit', row('kA')), makeNode('hit', row('kB'))]
+  const second = [makeNode('hit', row('kN')), makeNode('hit', row('kA')), makeNode('hit', row('kB'))]
+  let pass = 0
+  run(search + `
+    highlight('hit')
+    currentIndex = 1
+    runSearch('hit', { keepPosition: true, scroll: false })
+    assert.equal(currentIndex, 2)
+  `, commonCtx({
+    collectTextNodes: () => (pass++ === 0 ? first : second),
+    document: {
+      body: {},
+      querySelector: () => null,
+      createElement: () => ({ setAttribute() {}, removeAttribute() {}, getAttribute: () => null, parentElement: null }),
+      createRange: () => ({
+        setStart(node) { this.node = node },
+        setEnd() {},
+        surroundContents(mark) { mark.parentElement = this.node._row }
+      })
+    }
+  }))
+})
+
+test('the count area says when the searchable range may be incomplete', () => {
+  let incomplete = null
+  run(search + `runSearch('x', { scroll: false })`, commonCtx({
+    findScope: () => ({ scrollHeight: 2000, clientHeight: 400 }),
+    setIncomplete: (value) => { incomplete = value }
+  }))
+  assert.equal(incomplete, true)
+})
+
+test('a complete range raises no incompleteness notice', () => {
+  let incomplete = null
+  run(search + `runSearch('x', { scroll: false })`, commonCtx({
+    findScope: () => ({ scrollHeight: 400, clientHeight: 400 }),
+    setIncomplete: (value) => { incomplete = value }
+  }))
+  assert.equal(incomplete, false)
+})
+
+test('arrow keys step through the hits', () => {
+  const steps = []
+  run(`const field = ${inputKey};\n` +
+    `field({ key: 'ArrowDown', preventDefault() {}, stopPropagation() {} });\n` +
+    `field({ key: 'ArrowUp', preventDefault() {}, stopPropagation() {} });\n`, {
+    event: { key: 'Escape', preventDefault() {}, stopPropagation() {} },
+    isOpenChord: () => false, openRef: { current: true },
+    step: (delta) => steps.push(delta),
+    close: () => {}
+  })
+  assert.deepEqual(steps, [1, -1])
+})
+
+test('the 2,000-hit cap stops at the edge instead of wrapping', () => {
+  const calls = []
+  run(search + navSlice + `
+    const make = () => ({ isConnected: true, getAttribute: () => null, setAttribute() {}, removeAttribute() {}, scrollIntoView() {} })
+    marks = [make(), make()]
+    hitAnchors = [{ anchor: null, context: '', occurrence: 0, match: 'hit' }, { anchor: null, context: '', occurrence: 1, match: 'hit' }]
+    currentIndex = 1
+    hitOverflow = true
+    step(1)
+    assert.equal(currentIndex, 1)
+  `, commonCtx({ setStatus: (value) => calls.push(value) }))
+  assert.ok(calls.join(' ').includes('上限'), calls.join(' '))
+})
+
+test('the current hit flashes for 1.6s after a jump', () => {
+  const attrs = {}
+  let delay = 0
+  let fire = null
+  run(search + `
+    const make = () => ({ isConnected: true, getAttribute: () => null, setAttribute: (k, v) => { attrs[k] = v }, removeAttribute: (k) => { delete attrs[k] }, scrollIntoView() {} })
+    marks = [make()]
+    hitAnchors = [{ anchor: null, context: '', occurrence: 0, match: 'hit' }]
+    currentIndex = 0
+    flashCurrent()
+  `, commonCtx({
+    attrs,
+    window: { clearTimeout() {}, setTimeout(fn, ms) { fire = fn; delay = ms; return 1 } }
+  }))
+  assert.equal(attrs['data-cf-flash'], 'true')
+  assert.equal(delay, 1600)
+  fire()
+  assert.equal('data-cf-flash' in attrs, false)
 })
