@@ -146,7 +146,9 @@ npm version patch
 git push --follow-tags
 ```
 
-需要先在 npmjs.com 该包 → Settings → Trusted Publisher → GitHub Actions 填：org `ACGNnsj`、repo `dsh-conversation-find`、workflow `publish.yml`、environment 留空。
+需要先在 npmjs.com 该包 → Settings → Trusted Publisher → GitHub Actions 填：org `ACGNnsj`、repo `dsh-conversation-find`、workflow `publish.yml`、environment 留空，并勾选 “Allow npm publish”。
+
+> **当前状态（2026-12-03）**：本包的 Trusted Publisher **尚未开通**（npm 侧的 2FA 验证未通过），因此 `v*` 标签触发的自动发布仍会失败于 `npm error code ENEEDAUTH`。在此之前发版请用手工 `npm publish --access public`；CI 的手动 dispatch 可照常跑通 sanity check（`node --check` + `npm test`）。
 
 ## License
 
